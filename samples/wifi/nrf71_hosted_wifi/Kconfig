@@ -1,0 +1,58 @@
+#
+# Copyright (c) 2026 Nordic Semiconductor ASA
+#
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+#
+
+source "Kconfig.zephyr"
+
+rsource "../common/Kconfig.usbd"
+
+menu "nRF71 hosted Wi-Fi (FullMAC bridge)"
+
+choice HOSTED_TRANSPORT
+	prompt "Host transport"
+	default HOSTED_TRANSPORT_USB
+
+config HOSTED_TRANSPORT_USB
+	bool "USB vendor class (bulk IN/OUT)"
+	depends on USB_DEVICE_STACK_NEXT
+	help
+	  Carry the host protocol over a vendor specific USB function.
+
+config HOSTED_TRANSPORT_QSPI
+	bool "QSPI (placeholder, not implemented)"
+	help
+	  Placeholder for a QSPI host transport. The transport interface is in
+	  src/hosted_transport.h. The stub in src/hosted_qspi.c only returns
+	  -ENOTSUP.
+
+endchoice
+
+if HOSTED_TRANSPORT_USB
+
+config HOSTED_USB_OUT_BUF_COUNT
+	int "Number of OUT transfer buffers kept queued"
+	default 4
+
+config HOSTED_USB_IN_BUF_COUNT
+	int "Number of IN transfer buffers"
+	default 8
+
+endif # HOSTED_TRANSPORT_USB
+
+config HOSTED_BT_HCI_USB
+	bool "Bluetooth HCI over the native USB Bluetooth class"
+	default y
+	depends on USB_DEVICE_STACK_NEXT
+	select USBD_BT_HCI
+	help
+	  Expose the Bluetooth controller as a standard USB Bluetooth HCI
+	  function (wireless controller class). The Linux btusb driver binds it
+	  without any extra setup.
+
+config HOSTED_BRIDGE_STACK_SIZE
+	int "Bridge thread stack size"
+	default 4096
+
+endmenu

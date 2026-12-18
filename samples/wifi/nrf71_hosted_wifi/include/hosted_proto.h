@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) 2026 Nordic Semiconductor ASA
+ *
+ * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause OR GPL-2.0-only
+ */
+
+/*
+ * Host <-> nRF71 message protocol shared by the device firmware and the Linux
+ * driver. It is transport independent: one message is one hdr + payload, and
+ * the transport only has to move whole messages in both directions.
+ *
+ * All multi-byte fields are little endian.
+ */
+
+#ifndef HOSTED_PROTO_H_
+#define HOSTED_PROTO_H_
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#else
+#include <stdint.h>
+typedef uint8_t __u8;
+typedef int8_t __s8;
+typedef uint16_t __le16;
+typedef uint32_t __le32;
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
+#endif
+
+#define HOSTED_PROTO_VERSION	1
+#define HOSTED_MAX_MSG		2048
+#define HOSTED_MAX_CTRL_PAYLOAD	256
+
+enum hosted_chan {
+	HOSTED_CHAN_CTRL = 0,	/* commands, responses and events */
+	HOSTED_CHAN_DATA = 1,	/* 802.3 frames (not implemented yet) */
+};
+
+struct hosted_hdr {
+	__u8 chan;	/* enum hosted_chan */
+	__u8 op;	/* enum hosted_ctrl_op for HOSTED_CHAN_CTRL */
+	__le16 seq;	/* host assigned for commands, echoed in responses */
+	__le16 len;	/* payload length following this header */
+	__le16 rsvd;
+} __packed;
+
+enum hosted_ctrl_op {
+	/* host -> device */
+	HOSTED_OP_HELLO = 0x01,
+	HOSTED_OP_SCAN_REQ = 0x02,
+	/* device -> host, response to the command with the same seq */
+	HOSTED_OP_HELLO_RSP = 0x81,
+	HOSTED_OP_SCAN_RSP = 0x82,
+	/* device -> host, asynchronous events */
+	HOSTED_OP_EVT_SCAN_RESULT = 0xC0,
+	HOSTED_OP_EVT_SCAN_DONE = 0xC1,
+};
+
+struct hosted_hello {
+	__le16 version;		/* HOSTED_PROTO_VERSION the host speaks */
+	__le16 rsvd;
+} __packed;
+
+struct hosted_hello_rsp {
+	__le16 version;		/* HOSTED_PROTO_VERSION the device speaks */
+	__le16 caps;		/* HOSTED_CAP_* */
+	__u8 mac[6];		/* Wi-Fi MAC address of the device */
+	__u8 rsvd[2];
+} __packed;
+
+#define HOSTED_CAP_SCAN		(1U << 0)
+
+/* status codes returned in HOSTED_OP_*_RSP and HOSTED_OP_EVT_SCAN_DONE */
+#define HOSTED_STATUS_OK	0
+#define HOSTED_STATUS_ERR	1
+#define HOSTED_STATUS_BUSY	2
+#define HOSTED_STATUS_NOTSUP	3
+
+struct hosted_status {
+	__le16 status;
+	__le16 rsvd;
+} __packed;
+
+struct hosted_scan_req {
+	__le16 flags;		/* reserved, set to 0 */
+	__le16 rsvd;
+} __packed;
+
+enum hosted_band {
+	HOSTED_BAND_2G4 = 0,
+	HOSTED_BAND_5G = 1,
+	HOSTED_BAND_6G = 2,
+};
+
+enum hosted_sec {
+	HOSTED_SEC_OPEN = 0,
+	HOSTED_SEC_WPA2_PSK = 1,
+	HOSTED_SEC_WPA3_SAE = 2,
+	HOSTED_SEC_OTHER = 3,	/* secured, type not classified */
+};
+
+struct hosted_scan_result {
+	__u8 bssid[6];
+	__u8 band;		/* enum hosted_band */
+	__u8 channel;
+	__s8 rssi;		/* dBm */
+	__u8 security;		/* enum hosted_sec */
+	__u8 ssid_len;		/* 0..32 */
+	__u8 rsvd;
+	__u8 ssid[32];
+} __packed;
+
+#endif /* HOSTED_PROTO_H_ */

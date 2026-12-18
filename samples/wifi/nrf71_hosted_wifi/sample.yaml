@@ -1,0 +1,15 @@
+sample:
+  description: nRF7120 as a USB Wi-Fi FullMAC adapter with native USB Bluetooth HCI
+  name: nRF71 hosted Wi-Fi
+tests:
+  sample.nrf71_hosted_wifi:
+    sysbuild: true
+    build_only: true
+    integration_platforms:
+      - nrf7120dk/nrf7120/cpuapp
+    platform_allow:
+      - nrf7120dk/nrf7120/cpuapp
+    tags:
+      - ci_build
+      - sysbuild
+      - ci_samples_wifi

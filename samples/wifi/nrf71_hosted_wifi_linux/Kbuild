@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# nrf71_hosted.ko      transport independent cfg80211 FullMAC core
+# nrf71_hosted_usb.ko  USB bus driver (add nrf71_hosted_spi.o etc. later)
+
+obj-m += nrf71_hosted.o nrf71_hosted_usb.o
+
+nrf71_hosted-y := nrf71_hosted_core.o
+
+# hosted_proto.h is shared with the device firmware
+ccflags-y += -I$(src)/../nrf71_hosted_wifi/include -I$(src)
