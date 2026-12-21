@@ -12,9 +12,11 @@ the supplicant stay on the device (FullMAC), the host sends commands and
 receives events over a small protocol. The Bluetooth controller is exposed to
 the host at the same time through the native USB Bluetooth class.
 
-Implemented: **Wi-Fi scan**, **connect to open networks** and the data path (802.3
-frames in both directions). Secured networks are rejected with
-``HOSTED_STATUS_NOTSUP``.
+Implemented: **Wi-Fi scan**, **connect to open and WPA2-PSK networks** and the data
+path (802.3 frames in both directions). For WPA2-PSK the host derives the PMK
+(passphrase and SSID, done by wpa_supplicant) and sends it with the connect
+request, the supplicant on the device runs the 4-way handshake. Other security
+types are rejected with ``HOSTED_STATUS_NOTSUP``.
 
 Architecture
 ************
@@ -59,10 +61,27 @@ Testing
       sudo iw dev wlan0 connect <ssid>
       sudo dhclient -v wlan0
       ping -I wlan0 <gateway>
+#. Connect to a **WPA2-PSK** access point with NetworkManager::
+
+      nmcli device wifi connect <ssid> password <passphrase> ifname wlan0
+
+   or with a standalone wpa_supplicant, after ``nmcli device set wlan0 managed no``::
+
+      wpa_passphrase <ssid> <passphrase> | sed '/#psk/d' > /tmp/nrf71.conf
+      sudo wpa_supplicant -Dnl80211 -iwlan0 -c/tmp/nrf71.conf -B
+      sudo dhclient -v wlan0
 #. Bluetooth: ``btusb`` binds automatically, check with ``hciconfig`` or ``bluetoothctl list``.
 
 Status
 ******
 
-Scan and Bluetooth were tested on hardware. Connect and the data path are
-compiled only.
+Scan, Bluetooth, connect to open and WPA2-PSK networks (WPA2/WPA3 transition
+mode access point), DHCP and ping were tested on hardware, with NetworkManager
+and with a standalone wpa_supplicant.
+
+Known issues:
+
+* The device may stop answering on USB and restart after streaming video for a
+  while, the cause has not been found yet.
+* ``sendto()`` of the data path sometimes blocks for one or two seconds and
+  ``data queue full`` is logged under load.
