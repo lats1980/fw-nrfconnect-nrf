@@ -34,7 +34,7 @@ LOG_MODULE_REGISTER(hosted_usb, LOG_LEVEL_INF);
 #define HOSTED_FS_MPS		64
 #define HOSTED_HS_MPS		512
 
-#define HOSTED_MSG_MAX		(sizeof(struct hosted_hdr) + HOSTED_MAX_CTRL_PAYLOAD)
+#define HOSTED_MSG_MAX		(sizeof(struct hosted_hdr) + HOSTED_MAX_DATA_PAYLOAD)
 #define HOSTED_STATE_ENABLED	0
 
 UDC_BUF_POOL_DEFINE(hosted_out_pool, CONFIG_HOSTED_USB_OUT_BUF_COUNT,

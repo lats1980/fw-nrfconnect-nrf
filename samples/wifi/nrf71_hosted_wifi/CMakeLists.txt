@@ -14,6 +14,7 @@ target_include_directories(app PRIVATE include src)
 target_sources(app PRIVATE
   src/main.c
   src/hosted_bridge.c
+  src/hosted_data.c
 )
 
 target_sources_ifdef(CONFIG_HOSTED_TRANSPORT_USB app PRIVATE src/hosted_usb.c)

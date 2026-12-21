@@ -51,8 +51,27 @@ config HOSTED_BT_HCI_USB
 	  function (wireless controller class). The Linux btusb driver binds it
 	  without any extra setup.
 
+config HOSTED_WIFI_PS_DISABLE
+	bool "Disable Wi-Fi power save after connecting"
+	default y
+	help
+	  With power save enabled the device sends and receives in batches about
+	  once per listen interval (about one second), which makes the added
+	  latency visible as ping times of 1 s and bursts that overflow the
+	  queues. Disable it for a network adapter.
+
+config HOSTED_DEBUG_STUCK_DUMP
+	bool "Dump thread states when a scan request does not return"
+	default y
+	select THREAD_MONITOR
+	select THREAD_NAME
+	help
+	  Debug aid. If net_mgmt(NET_REQUEST_WIFI_SCAN) has not returned after
+	  three seconds, log every thread with its state and the object it is
+	  waiting on.
+
 config HOSTED_BRIDGE_STACK_SIZE
 	int "Bridge thread stack size"
-	default 4096
+	default 6144
 
 endmenu
