@@ -5,8 +5,8 @@ nRF71 hosted Wi-Fi: Linux driver
 
 Linux cfg80211 FullMAC driver for the device firmware in
 ``samples/wifi/nrf71_hosted_wifi``. The device runs the Wi-Fi driver and the
-supplicant, Linux only sends high level commands. Scan, connect to open
-networks and the data path are implemented.
+supplicant, Linux only sends high level commands. Scan, connect to open and
+WPA2-PSK networks and the data path are implemented.
 
 Layout
 ******
@@ -61,7 +61,13 @@ function, so the in-tree ``btusb`` driver binds it without any extra step:
 Limitations
 ***********
 
-* Open networks only. ``connect`` rejects any security with ``-EOPNOTSUPP``.
+* Open and WPA2-PSK (CCMP) only. ``connect`` rejects other security with
+  ``-EOPNOTSUPP``. The driver reports ``NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK``,
+  so wpa_supplicant passes the PMK and the device performs the handshake.
+* The scan results carry a synthesized RSN element (CCMP and PSK or SAE) built
+  from the security type the device reports, not the real one of the access point.
+  The device reports WPA3-SAE for WPA2/WPA3 transition mode access points too, so
+  SAE implies that PSK is offered as well. A WPA3-only access point therefore
+  fails when connecting with a passphrase instead of being hidden.
 * Frames are sent one bulk transfer at a time from a worker, there is no
   aggregation yet.
-* Offload flags for the 4-way handshake are not reported yet.

@@ -72,6 +72,7 @@ struct nrf71h {
 	bool local_disconnect;
 	u8 req_ssid[IEEE80211_MAX_SSID_LEN];
 	u8 req_ssid_len;
+	u8 req_sec;		/* enum hosted_sec of the pending connection */
 	u8 req_bssid[ETH_ALEN];
 	struct delayed_work connect_timeout;
 
@@ -274,12 +275,71 @@ static struct ieee80211_channel *nrf71h_find_chan(struct nrf71h *h, u8 band, u8 
 	return ieee80211_get_channel(h->wiphy, freq);
 }
 
+/* RSN information element for WPA2-Personal (CCMP, PSK) or WPA3 (CCMP, SAE).
+ * The device does not report the real element, but wpa_supplicant needs one
+ * to select the network and to build its connect request.
+ */
+static size_t nrf71h_put_rsn(u8 *p, u8 sec)
+{
+	static const u8 oui[3] = { 0x00, 0x0f, 0xac };
+	size_t n = 0;
+
+	/* The device reports WPA3-SAE for transition mode access points as well and
+	 * the two cannot be told apart, so SAE implies PSK is offered too. A pure
+	 * WPA3 access point then fails at connect time instead of being hidden.
+	 */
+	bool psk = true;
+	bool sae = sec != HOSTED_SEC_WPA2_PSK;
+
+	p[n++] = WLAN_EID_RSN;
+	p[n++] = 0;					/* length, set below */
+	p[n++] = 1; p[n++] = 0;				/* version */
+	memcpy(&p[n], oui, 3); n += 3; p[n++] = 4;	/* group: CCMP */
+	p[n++] = 1; p[n++] = 0;				/* one pairwise */
+	memcpy(&p[n], oui, 3); n += 3; p[n++] = 4;	/* CCMP */
+	p[n++] = psk + sae; p[n++] = 0;			/* AKM count */
+	if (psk) {
+		memcpy(&p[n], oui, 3); n += 3; p[n++] = 2;	/* PSK */
+	}
+	if (sae) {
+		memcpy(&p[n], oui, 3); n += 3; p[n++] = 8;	/* SAE */
+	}
+	/* capabilities: MFP capable */
+	p[n++] = 0x80; p[n++] = 0;
+	p[1] = n - 2;
+
+	return n;
+}
+
+#define NRF71H_MAX_IE	(2 + IEEE80211_MAX_SSID_LEN + 3 + 26)
+
+static size_t nrf71h_build_ie(u8 *ie, const u8 *ssid, u8 ssid_len, u8 band, u8 ch, u8 sec)
+{
+	size_t n = 0;
+
+	ie[n++] = WLAN_EID_SSID;
+	ie[n++] = ssid_len;
+	memcpy(&ie[n], ssid, ssid_len);
+	n += ssid_len;
+	if (band == HOSTED_BAND_2G4) {
+		ie[n++] = WLAN_EID_DS_PARAMS;
+		ie[n++] = 1;
+		ie[n++] = ch;
+	}
+	/* HOSTED_SEC_OTHER cannot be told apart, only the privacy bit is set */
+	if (sec == HOSTED_SEC_WPA2_PSK || sec == HOSTED_SEC_WPA3_SAE ||
+	    sec == HOSTED_SEC_WPA2_WPA3)
+		n += nrf71h_put_rsn(&ie[n], sec);
+
+	return n;
+}
+
 static void nrf71h_evt_scan_result(struct nrf71h *h, const struct hosted_scan_result *r)
 {
 	struct ieee80211_channel *chan;
 	struct cfg80211_bss *bss;
-	u8 ie[2 + 32 + 3];
-	size_t ielen = 0;
+	u8 ie[NRF71H_MAX_IE];
+	size_t ielen;
 	u16 capab = WLAN_CAPABILITY_ESS;
 	u8 ssid_len = min_t(u8, r->ssid_len, sizeof(r->ssid));
 
@@ -287,19 +347,12 @@ static void nrf71h_evt_scan_result(struct nrf71h *h, const struct hosted_scan_re
 	if (!chan)
 		return;
 
-	ie[ielen++] = WLAN_EID_SSID;
-	ie[ielen++] = ssid_len;
-	memcpy(&ie[ielen], r->ssid, ssid_len);
-	ielen += ssid_len;
-	if (r->band == HOSTED_BAND_2G4) {
-		ie[ielen++] = WLAN_EID_DS_PARAMS;
-		ie[ielen++] = 1;
-		ie[ielen++] = r->channel;
-	}
+	ielen = nrf71h_build_ie(ie, r->ssid, ssid_len, r->band, r->channel, r->security);
 
 	if (r->security != HOSTED_SEC_OPEN)
 		capab |= WLAN_CAPABILITY_PRIVACY;
 
+	dev_dbg(h->dev, "scan %pM sec %u\n", r->bssid, r->security);
 	bss = cfg80211_inform_bss(h->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN,
 				  r->bssid, ktime_to_us(ktime_get_boottime()), capab, 100,
 				  ie, ielen, DBM_TO_MBM(r->rssi), GFP_KERNEL);
@@ -346,24 +399,28 @@ static void nrf71h_evt_scan_done(struct nrf71h *h, const struct hosted_status *s
 static void nrf71h_ensure_bss(struct nrf71h *h, const u8 *bssid, struct ieee80211_channel *chan)
 {
 	struct cfg80211_bss *bss;
-	u8 ie[2 + IEEE80211_MAX_SSID_LEN];
+	u8 ie[NRF71H_MAX_IE];
+	u16 capab = WLAN_CAPABILITY_ESS;
+	size_t ielen;
 
 	if (!chan)
 		return;
 
 	bss = cfg80211_get_bss(h->wiphy, chan, bssid, h->req_ssid, h->req_ssid_len,
-			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_OFF);
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
 	if (bss) {
 		cfg80211_put_bss(h->wiphy, bss);
 		return;
 	}
 
-	ie[0] = WLAN_EID_SSID;
-	ie[1] = h->req_ssid_len;
-	memcpy(&ie[2], h->req_ssid, h->req_ssid_len);
+	if (h->req_sec != HOSTED_SEC_OPEN)
+		capab |= WLAN_CAPABILITY_PRIVACY;
+	ielen = nrf71h_build_ie(ie, h->req_ssid, h->req_ssid_len,
+				chan->band == NL80211_BAND_5GHZ ? HOSTED_BAND_5G : HOSTED_BAND_2G4,
+				ieee80211_frequency_to_channel(chan->center_freq), h->req_sec);
 	bss = cfg80211_inform_bss(h->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN, bssid,
-				  ktime_to_us(ktime_get_boottime()), WLAN_CAPABILITY_ESS, 100,
-				  ie, 2 + h->req_ssid_len, DBM_TO_MBM(-60), GFP_KERNEL);
+				  ktime_to_us(ktime_get_boottime()), capab, 100, ie, ielen,
+				  DBM_TO_MBM(-60), GFP_KERNEL);
 	if (bss)
 		cfg80211_put_bss(h->wiphy, bss);
 }
@@ -418,6 +475,20 @@ static void nrf71h_evt_connect_result(struct nrf71h *h, const struct hosted_conn
 	netif_carrier_on(h->ndev);
 	cfg80211_connect_result(h->ndev, bssid, NULL, 0, NULL, 0, WLAN_STATUS_SUCCESS, GFP_KERNEL);
 	dev_info(h->dev, "connected to %pM\n", bssid);
+}
+
+/* Tell cfg80211 that the link is gone without help from the device, for a
+ * device that vanished. cfg80211 warns if a netdev is removed while it still
+ * believes it is connected.
+ */
+static void nrf71h_drop_link(struct nrf71h *h, u16 reason)
+{
+	if (!READ_ONCE(h->connected))
+		return;
+
+	WRITE_ONCE(h->connected, false);
+	netif_carrier_off(h->ndev);
+	cfg80211_disconnected(h->ndev, reason, NULL, 0, true, GFP_KERNEL);
 }
 
 static void nrf71h_evt_disconnected(struct nrf71h *h, const struct hosted_disconnected *d)
@@ -608,10 +679,26 @@ static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 	dev_info(h->dev, "connect to \"%.*s\" requested by %s (pid %d)\n", (int)sme->ssid_len,
 		 sme->ssid, current->comm, current->pid);
 
-	/* Only open networks are supported by now */
-	if (sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_ciphers_pairwise ||
-	    sme->crypto.n_akm_suites)
+	if (!sme->privacy && !sme->crypto.wpa_versions && !sme->crypto.n_akm_suites) {
+		req.security = HOSTED_SEC_OPEN;
+	} else if ((sme->crypto.wpa_versions & NL80211_WPA_VERSION_2) &&
+		   !(sme->crypto.wpa_versions & ~NL80211_WPA_VERSION_2) &&
+		   sme->crypto.n_akm_suites == 1 &&
+		   (sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_PSK ||
+		    sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_PSK_SHA256) &&
+		   (h->caps & HOSTED_CAP_CONNECT_WPA2_PSK)) {
+		/* wpa_supplicant hands over the PMK when the 4-way handshake is offloaded */
+		if (!sme->crypto.psk) {
+			dev_warn(h->dev, "WPA2-PSK connect without a PMK\n");
+			return -EINVAL;
+		}
+		req.security = HOSTED_SEC_WPA2_PSK;
+		req.psk_len = HOSTED_PSK_LEN;
+		memcpy(req.psk, sme->crypto.psk, HOSTED_PSK_LEN);
+	} else {
 		return -EOPNOTSUPP;
+	}
+
 	if (!sme->ssid_len || sme->ssid_len > IEEE80211_MAX_SSID_LEN)
 		return -EINVAL;
 	if (h->connecting || h->connected)
@@ -619,7 +706,6 @@ static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 	req.ssid_len = sme->ssid_len;
 	memcpy(req.ssid, sme->ssid, sme->ssid_len);
-	req.security = HOSTED_SEC_OPEN;
 	if (sme->bssid)
 		memcpy(req.bssid, sme->bssid, ETH_ALEN);
 	if (sme->channel) {
@@ -629,6 +715,7 @@ static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 	}
 
 	h->req_ssid_len = sme->ssid_len;
+	h->req_sec = req.security;
 	memcpy(h->req_ssid, sme->ssid, sme->ssid_len);
 	memcpy(h->req_bssid, req.bssid, ETH_ALEN);
 	h->local_disconnect = false;
@@ -636,6 +723,7 @@ static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 	err = nrf71h_status_cmd(h, HOSTED_OP_CONNECT_REQ, &req, sizeof(req),
 				HOSTED_OP_CONNECT_RSP, CONNECT_CMD_TIMEOUT_MS);
+	memzero_explicit(req.psk, sizeof(req.psk));
 	if (err) {
 		h->connecting = false;
 		return err;
@@ -656,11 +744,17 @@ static int nrf71h_cfg_disconnect(struct wiphy *wiphy, struct net_device *ndev, u
 	h->local_disconnect = true;
 	err = nrf71h_status_cmd(h, HOSTED_OP_DISCONNECT_REQ, NULL, 0, HOSTED_OP_DISCONNECT_RSP,
 				CMD_TIMEOUT_MS);
-	if (err)
+	if (err) {
 		h->local_disconnect = false;
+		/* The device cannot answer (unplugged), nothing else will end the link */
+		if (err == -ENODEV || err == -ESHUTDOWN || err == -EPROTO || err == -EPIPE)
+			nrf71h_drop_link(h, reason_code);
+	}
 
 	return err;
 }
+
+static const u32 nrf71h_cipher_suites[] = { WLAN_CIPHER_SUITE_CCMP };
 
 static const struct cfg80211_ops nrf71h_cfg_ops = {
 	.scan = nrf71h_cfg_scan,
@@ -796,6 +890,8 @@ struct nrf71h *nrf71h_alloc(struct device *dev, const struct nrf71h_bus_ops *ops
 	set_wiphy_dev(wiphy, dev);
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	wiphy->max_scan_ssids = 1;
+	wiphy->cipher_suites = nrf71h_cipher_suites;
+	wiphy->n_cipher_suites = ARRAY_SIZE(nrf71h_cipher_suites);
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 
 	return h;
@@ -827,6 +923,8 @@ int nrf71h_register(struct nrf71h *h)
 		eth_random_addr(h->mac);
 	}
 	memcpy(h->wiphy->perm_addr, h->mac, ETH_ALEN);
+	if (h->caps & HOSTED_CAP_CONNECT_WPA2_PSK)
+		wiphy_ext_feature_set(h->wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
 
 	err = nrf71h_setup_bands(h);
 	if (err)
@@ -875,7 +973,7 @@ EXPORT_SYMBOL_GPL(nrf71h_register);
 
 void nrf71h_unregister(struct nrf71h *h)
 {
-	WRITE_ONCE(h->connected, false);
+	nrf71h_drop_link(h, WLAN_REASON_UNSPECIFIED);
 	h->connecting = false;
 	cancel_delayed_work_sync(&h->connect_timeout);
 	cancel_delayed_work_sync(&h->scan_timeout);
