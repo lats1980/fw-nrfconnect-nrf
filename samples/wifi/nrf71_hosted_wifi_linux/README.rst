@@ -5,7 +5,8 @@ nRF71 hosted Wi-Fi: Linux driver
 
 Linux cfg80211 FullMAC driver for the device firmware in
 ``samples/wifi/nrf71_hosted_wifi``. The device runs the Wi-Fi driver and the
-supplicant, Linux only sends high level commands. Only **scan** is implemented.
+supplicant, Linux only sends high level commands. Scan, connect to open
+networks and the data path are implemented.
 
 Layout
 ******
@@ -60,5 +61,7 @@ function, so the in-tree ``btusb`` driver binds it without any extra step:
 Limitations
 ***********
 
-* Scan only. No connect, no data path (``ndo_start_xmit`` drops frames).
+* Open networks only. ``connect`` rejects any security with ``-EOPNOTSUPP``.
+* Frames are sent one bulk transfer at a time from a worker, there is no
+  aggregation yet.
 * Offload flags for the 4-way handshake are not reported yet.

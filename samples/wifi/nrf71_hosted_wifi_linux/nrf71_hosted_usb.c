@@ -7,6 +7,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
 
@@ -20,6 +21,7 @@
 struct nrf71h_usb {
 	struct usb_device *udev;
 	struct nrf71h *h;
+	struct mutex tx_lock;	/* messages must not interleave on the bulk pipe */
 	u8 in_ep;
 	u8 out_ep;
 	struct usb_anchor rx_anchor;
@@ -33,9 +35,14 @@ static int nrf71h_usb_tx(void *bus_priv, const void *msg, size_t len)
 	int err;
 
 	/* msg is kmalloc'ed by the core and therefore valid for DMA */
+	mutex_lock(&u->tx_lock);
 	err = usb_bulk_msg(u->udev, usb_sndbulkpipe(u->udev, u->out_ep), (void *)msg, len,
 			   &actual, NRF71H_TX_TIMEOUT_MS);
-	if (!err && actual != len)
+	mutex_unlock(&u->tx_lock);
+	if (err)
+		dev_warn_ratelimited(&u->udev->dev, "bulk out failed (%d), %zu bytes, sent %d\n",
+				     err, len, actual);
+	else if (actual != len)
 		err = -EIO;
 
 	return err;
@@ -68,7 +75,9 @@ static void nrf71h_usb_rx_complete(struct urb *urb)
 	err = usb_submit_urb(urb, GFP_ATOMIC);
 	if (err) {
 		usb_unanchor_urb(urb);
-		dev_err(&u->udev->dev, "rx urb resubmit failed (%d)\n", err);
+		/* these are expected while the device is going away */
+		if (err != -ENODEV && err != -ESHUTDOWN && err != -EPERM)
+			dev_err(&u->udev->dev, "rx urb resubmit failed (%d)\n", err);
 	}
 }
 
@@ -133,6 +142,7 @@ static int nrf71h_usb_probe(struct usb_interface *intf, const struct usb_device_
 	u->in_ep = usb_endpoint_num(ep_in);
 	u->out_ep = usb_endpoint_num(ep_out);
 	init_usb_anchor(&u->rx_anchor);
+	mutex_init(&u->tx_lock);
 
 	u->h = nrf71h_alloc(&intf->dev, &nrf71h_usb_ops, u);
 	if (!u->h) {

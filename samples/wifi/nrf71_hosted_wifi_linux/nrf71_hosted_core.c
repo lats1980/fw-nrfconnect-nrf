@@ -3,8 +3,8 @@
  * Copyright (c) 2026 Nordic Semiconductor ASA
  *
  * cfg80211 FullMAC driver core for the nRF71 hosted Wi-Fi device. Only scan
- * is implemented. The transport is provided by a bus module through
- * struct nrf71h_bus_ops.
+ * and connect to open networks are implemented. The transport is provided by
+ * a bus module through struct nrf71h_bus_ops.
  */
 
 #include <linux/completion.h>
@@ -21,7 +21,11 @@
 
 #include "nrf71_hosted.h"
 
-#define CMD_TIMEOUT_MS	2000
+#define CMD_TIMEOUT_MS		2000
+#define CONNECT_CMD_TIMEOUT_MS	5000
+#define CONNECT_TIMEOUT_MS	20000
+#define TXQ_MAX			256
+#define SCAN_TIMEOUT_MS		30000
 
 struct nrf71h_evt {
 	struct list_head node;
@@ -60,6 +64,22 @@ struct nrf71h {
 	/* scan */
 	spinlock_t scan_lock;
 	struct cfg80211_scan_request *scan_req;
+	struct delayed_work scan_timeout;
+
+	/* connection */
+	bool connecting;
+	bool connected;
+	bool local_disconnect;
+	u8 req_ssid[IEEE80211_MAX_SSID_LEN];
+	u8 req_ssid_len;
+	u8 req_bssid[ETH_ALEN];
+	struct delayed_work connect_timeout;
+
+	/* data path: the bus tx may sleep, so frames are queued to a worker */
+	struct sk_buff_head txq;
+	struct work_struct tx_work;
+	struct workqueue_struct *tx_wq;
+	u8 *tx_buf;
 
 	u8 mac[ETH_ALEN];
 	u16 caps;
@@ -141,7 +161,8 @@ static int nrf71h_setup_bands(struct nrf71h *h)
 /* ------------------------------------------------------------------ */
 
 static int nrf71h_cmd(struct nrf71h *h, u8 op, const void *payload, size_t plen,
-		      u8 rsp_op, void *rsp, size_t rsp_max, size_t *rsp_len)
+		      u8 rsp_op, void *rsp, size_t rsp_max, size_t *rsp_len,
+		      unsigned int timeout_ms)
 {
 	struct hosted_hdr *hdr;
 	unsigned long flags;
@@ -180,7 +201,7 @@ static int nrf71h_cmd(struct nrf71h *h, u8 op, const void *payload, size_t plen,
 
 	err = h->ops->tx(h->bus_priv, msg, total);
 	if (!err && !wait_for_completion_timeout(&h->cmd_done,
-						 msecs_to_jiffies(CMD_TIMEOUT_MS)))
+						 msecs_to_jiffies(timeout_ms)))
 		err = -ETIMEDOUT;
 
 	spin_lock_irqsave(&h->pend_lock, flags);
@@ -202,13 +223,13 @@ static int nrf71h_cmd(struct nrf71h *h, u8 op, const void *payload, size_t plen,
 }
 
 static int nrf71h_status_cmd(struct nrf71h *h, u8 op, const void *payload,
-			     size_t plen, u8 rsp_op)
+			     size_t plen, u8 rsp_op, unsigned int timeout_ms)
 {
 	struct hosted_status st;
 	size_t rlen = 0;
 	int err;
 
-	err = nrf71h_cmd(h, op, payload, plen, rsp_op, &st, sizeof(st), &rlen);
+	err = nrf71h_cmd(h, op, payload, plen, rsp_op, &st, sizeof(st), &rlen, timeout_ms);
 	if (err)
 		return err;
 	if (rlen < sizeof(st))
@@ -286,11 +307,13 @@ static void nrf71h_evt_scan_result(struct nrf71h *h, const struct hosted_scan_re
 		cfg80211_put_bss(h->wiphy, bss);
 }
 
-static void nrf71h_evt_scan_done(struct nrf71h *h, const struct hosted_status *st)
+/* Complete a pending scan request. cfg80211 requires this before the netdev
+ * goes down and the request is invalid afterwards, so it must be done exactly
+ * once and only through here.
+ */
+static void nrf71h_finish_scan(struct nrf71h *h, bool aborted)
 {
-	struct cfg80211_scan_info info = {
-		.aborted = le16_to_cpu(st->status) != HOSTED_STATUS_OK,
-	};
+	struct cfg80211_scan_info info = { .aborted = aborted };
 	struct cfg80211_scan_request *req;
 	unsigned long flags;
 
@@ -301,6 +324,123 @@ static void nrf71h_evt_scan_done(struct nrf71h *h, const struct hosted_status *s
 
 	if (req)
 		cfg80211_scan_done(req, &info);
+}
+
+static void nrf71h_scan_timeout_work(struct work_struct *work)
+{
+	struct nrf71h *h = container_of(work, struct nrf71h, scan_timeout.work);
+
+	dev_warn(h->dev, "scan timed out\n");
+	nrf71h_finish_scan(h, true);
+}
+
+static void nrf71h_evt_scan_done(struct nrf71h *h, const struct hosted_status *st)
+{
+	cancel_delayed_work(&h->scan_timeout);
+	nrf71h_finish_scan(h, le16_to_cpu(st->status) != HOSTED_STATUS_OK);
+}
+
+/* cfg80211 needs the BSS of a successful connection in its table. It is
+ * normally there from the scan, add it if the entry has aged out.
+ */
+static void nrf71h_ensure_bss(struct nrf71h *h, const u8 *bssid, struct ieee80211_channel *chan)
+{
+	struct cfg80211_bss *bss;
+	u8 ie[2 + IEEE80211_MAX_SSID_LEN];
+
+	if (!chan)
+		return;
+
+	bss = cfg80211_get_bss(h->wiphy, chan, bssid, h->req_ssid, h->req_ssid_len,
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_OFF);
+	if (bss) {
+		cfg80211_put_bss(h->wiphy, bss);
+		return;
+	}
+
+	ie[0] = WLAN_EID_SSID;
+	ie[1] = h->req_ssid_len;
+	memcpy(&ie[2], h->req_ssid, h->req_ssid_len);
+	bss = cfg80211_inform_bss(h->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN, bssid,
+				  ktime_to_us(ktime_get_boottime()), WLAN_CAPABILITY_ESS, 100,
+				  ie, 2 + h->req_ssid_len, DBM_TO_MBM(-60), GFP_KERNEL);
+	if (bss)
+		cfg80211_put_bss(h->wiphy, bss);
+}
+
+static void nrf71h_connect_timeout_work(struct work_struct *work)
+{
+	struct nrf71h *h = container_of(work, struct nrf71h, connect_timeout.work);
+
+	if (!h->connecting)
+		return;
+
+	h->connecting = false;
+	dev_warn(h->dev, "connect timed out\n");
+	/* make the device stop trying */
+	nrf71h_status_cmd(h, HOSTED_OP_DISCONNECT_REQ, NULL, 0, HOSTED_OP_DISCONNECT_RSP,
+			  CMD_TIMEOUT_MS);
+	cfg80211_connect_result(h->ndev, NULL, NULL, 0, NULL, 0,
+				WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+}
+
+static void nrf71h_evt_connect_result(struct nrf71h *h, const struct hosted_connect_result *r)
+{
+	bool ok = le16_to_cpu(r->status) == HOSTED_STATUS_OK;
+	u8 bssid[ETH_ALEN];
+
+	if (!h->connecting)
+		return;
+
+	cancel_delayed_work_sync(&h->connect_timeout);
+	h->connecting = false;
+
+	if (!ok) {
+		dev_info(h->dev, "connect failed (reason %u)\n", le16_to_cpu(r->reason));
+		cfg80211_connect_result(h->ndev, NULL, NULL, 0, NULL, 0,
+					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+		return;
+	}
+
+	memcpy(bssid, r->bssid, ETH_ALEN);
+	if (is_zero_ether_addr(bssid))
+		memcpy(bssid, h->req_bssid, ETH_ALEN);
+	if (is_zero_ether_addr(bssid)) {
+		dev_warn(h->dev, "device did not report the BSSID\n");
+		eth_zero_addr(bssid);
+		bssid[0] = 0x02;
+		bssid[5] = 0x01;
+	}
+
+	nrf71h_ensure_bss(h, bssid, nrf71h_find_chan(h, r->band, r->channel));
+
+	WRITE_ONCE(h->connected, true);
+	netif_carrier_on(h->ndev);
+	cfg80211_connect_result(h->ndev, bssid, NULL, 0, NULL, 0, WLAN_STATUS_SUCCESS, GFP_KERNEL);
+	dev_info(h->dev, "connected to %pM\n", bssid);
+}
+
+static void nrf71h_evt_disconnected(struct nrf71h *h, const struct hosted_disconnected *d)
+{
+	bool local = h->local_disconnect;
+
+	h->local_disconnect = false;
+
+	if (h->connecting) {
+		cancel_delayed_work_sync(&h->connect_timeout);
+		h->connecting = false;
+		cfg80211_connect_result(h->ndev, NULL, NULL, 0, NULL, 0,
+					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+		return;
+	}
+
+	if (!h->connected)
+		return;
+
+	WRITE_ONCE(h->connected, false);
+	netif_carrier_off(h->ndev);
+	cfg80211_disconnected(h->ndev, le16_to_cpu(d->reason), NULL, 0, local, GFP_KERNEL);
+	dev_info(h->dev, "disconnected\n");
 }
 
 static void nrf71h_evt_work(struct work_struct *work)
@@ -328,6 +468,14 @@ static void nrf71h_evt_work(struct work_struct *work)
 			if (e->len >= sizeof(struct hosted_status))
 				nrf71h_evt_scan_done(h, (void *)e->data);
 			break;
+		case HOSTED_OP_EVT_CONNECT_RESULT:
+			if (e->len >= sizeof(struct hosted_connect_result))
+				nrf71h_evt_connect_result(h, (void *)e->data);
+			break;
+		case HOSTED_OP_EVT_DISCONNECTED:
+			if (e->len >= sizeof(struct hosted_disconnected))
+				nrf71h_evt_disconnected(h, (void *)e->data);
+			break;
 		default:
 			dev_dbg(h->dev, "unknown event 0x%02x\n", e->op);
 			break;
@@ -340,6 +488,27 @@ static void nrf71h_evt_work(struct work_struct *work)
 /* ------------------------------------------------------------------ */
 /* RX from the bus                                                     */
 /* ------------------------------------------------------------------ */
+
+static void nrf71h_rx_data(struct nrf71h *h, const void *data, size_t len)
+{
+	struct net_device *ndev = h->ndev;
+	struct sk_buff *skb;
+
+	if (!READ_ONCE(h->connected) || !ndev || len < ETH_HLEN || len > HOSTED_MAX_DATA_PAYLOAD)
+		return;
+
+	skb = netdev_alloc_skb_ip_align(ndev, len);
+	if (!skb) {
+		ndev->stats.rx_dropped++;
+		return;
+	}
+
+	skb_put_data(skb, data, len);
+	skb->protocol = eth_type_trans(skb, ndev);
+	ndev->stats.rx_packets++;
+	ndev->stats.rx_bytes += len;
+	netif_rx(skb);
+}
 
 void nrf71h_rx(struct nrf71h *h, const void *msg, size_t len)
 {
@@ -356,8 +525,13 @@ void nrf71h_rx(struct nrf71h *h, const void *msg, size_t len)
 		return;
 	payload = msg + sizeof(*hdr);
 
+	if (hdr->chan == HOSTED_CHAN_DATA) {
+		nrf71h_rx_data(h, payload, plen);
+		return;
+	}
+
 	if (hdr->chan != HOSTED_CHAN_CTRL)
-		return; /* data channel not implemented yet */
+		return;
 
 	if (hdr->op >= HOSTED_OP_EVT_SCAN_RESULT) {
 		struct nrf71h_evt *e = kmalloc(sizeof(*e) + plen, GFP_ATOMIC);
@@ -408,7 +582,8 @@ static int nrf71h_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *re
 	h->scan_req = request;
 	spin_unlock_irqrestore(&h->scan_lock, flags);
 
-	err = nrf71h_status_cmd(h, HOSTED_OP_SCAN_REQ, &req, sizeof(req), HOSTED_OP_SCAN_RSP);
+	err = nrf71h_status_cmd(h, HOSTED_OP_SCAN_REQ, &req, sizeof(req), HOSTED_OP_SCAN_RSP,
+			       CMD_TIMEOUT_MS);
 	if (err) {
 		spin_lock_irqsave(&h->scan_lock, flags);
 		/* the done event may have already completed the request */
@@ -418,11 +593,79 @@ static int nrf71h_cfg_scan(struct wiphy *wiphy, struct cfg80211_scan_request *re
 		return err;
 	}
 
+	queue_delayed_work(h->wq, &h->scan_timeout, msecs_to_jiffies(SCAN_TIMEOUT_MS));
+
 	return 0;
+}
+
+static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
+			      struct cfg80211_connect_params *sme)
+{
+	struct nrf71h *h = wiphy_priv(wiphy);
+	struct hosted_connect_req req = { 0 };
+	int err;
+
+	dev_info(h->dev, "connect to \"%.*s\" requested by %s (pid %d)\n", (int)sme->ssid_len,
+		 sme->ssid, current->comm, current->pid);
+
+	/* Only open networks are supported by now */
+	if (sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_ciphers_pairwise ||
+	    sme->crypto.n_akm_suites)
+		return -EOPNOTSUPP;
+	if (!sme->ssid_len || sme->ssid_len > IEEE80211_MAX_SSID_LEN)
+		return -EINVAL;
+	if (h->connecting || h->connected)
+		return -EBUSY;
+
+	req.ssid_len = sme->ssid_len;
+	memcpy(req.ssid, sme->ssid, sme->ssid_len);
+	req.security = HOSTED_SEC_OPEN;
+	if (sme->bssid)
+		memcpy(req.bssid, sme->bssid, ETH_ALEN);
+	if (sme->channel) {
+		req.channel = ieee80211_frequency_to_channel(sme->channel->center_freq);
+		req.band = sme->channel->band == NL80211_BAND_5GHZ ? HOSTED_BAND_5G
+								    : HOSTED_BAND_2G4;
+	}
+
+	h->req_ssid_len = sme->ssid_len;
+	memcpy(h->req_ssid, sme->ssid, sme->ssid_len);
+	memcpy(h->req_bssid, req.bssid, ETH_ALEN);
+	h->local_disconnect = false;
+	h->connecting = true;
+
+	err = nrf71h_status_cmd(h, HOSTED_OP_CONNECT_REQ, &req, sizeof(req),
+				HOSTED_OP_CONNECT_RSP, CONNECT_CMD_TIMEOUT_MS);
+	if (err) {
+		h->connecting = false;
+		return err;
+	}
+
+	queue_delayed_work(h->wq, &h->connect_timeout, msecs_to_jiffies(CONNECT_TIMEOUT_MS));
+
+	return 0;
+}
+
+static int nrf71h_cfg_disconnect(struct wiphy *wiphy, struct net_device *ndev, u16 reason_code)
+{
+	struct nrf71h *h = wiphy_priv(wiphy);
+	int err;
+
+	dev_info(h->dev, "disconnect (reason %u) requested by %s (pid %d)\n", reason_code,
+		 current->comm, current->pid);
+	h->local_disconnect = true;
+	err = nrf71h_status_cmd(h, HOSTED_OP_DISCONNECT_REQ, NULL, 0, HOSTED_OP_DISCONNECT_RSP,
+				CMD_TIMEOUT_MS);
+	if (err)
+		h->local_disconnect = false;
+
+	return err;
 }
 
 static const struct cfg80211_ops nrf71h_cfg_ops = {
 	.scan = nrf71h_cfg_scan,
+	.connect = nrf71h_cfg_connect,
+	.disconnect = nrf71h_cfg_disconnect,
 };
 
 /* ------------------------------------------------------------------ */
@@ -438,6 +681,11 @@ static int nrf71h_ndo_open(struct net_device *ndev)
 
 static int nrf71h_ndo_stop(struct net_device *ndev)
 {
+	struct nrf71h *h = wiphy_priv(ndev->ieee80211_ptr->wiphy);
+
+	/* cfg80211 warns if a scan is still pending when the netdev goes down */
+	cancel_delayed_work(&h->scan_timeout);
+	nrf71h_finish_scan(h, true);
 	netif_stop_queue(ndev);
 
 	return 0;
@@ -445,10 +693,51 @@ static int nrf71h_ndo_stop(struct net_device *ndev)
 
 static netdev_tx_t nrf71h_ndo_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
-	ndev->stats.tx_dropped++;
-	dev_kfree_skb_any(skb);
+	struct nrf71h *h = wiphy_priv(ndev->ieee80211_ptr->wiphy);
+
+	if (!READ_ONCE(h->connected) || skb->len > HOSTED_MAX_DATA_PAYLOAD) {
+		ndev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	skb_queue_tail(&h->txq, skb);
+	if (skb_queue_len(&h->txq) >= TXQ_MAX)
+		netif_stop_queue(ndev);
+	queue_work(h->tx_wq, &h->tx_work);
 
 	return NETDEV_TX_OK;
+}
+
+static void nrf71h_tx_work(struct work_struct *work)
+{
+	struct nrf71h *h = container_of(work, struct nrf71h, tx_work);
+	struct hosted_hdr *hdr = (struct hosted_hdr *)h->tx_buf;
+	struct sk_buff *skb;
+	int err;
+
+	while ((skb = skb_dequeue(&h->txq))) {
+		hdr->chan = HOSTED_CHAN_DATA;
+		hdr->op = 0;
+		hdr->seq = 0;
+		hdr->len = cpu_to_le16(skb->len);
+		hdr->rsvd = 0;
+		memcpy(h->tx_buf + sizeof(*hdr), skb->data, skb->len);
+
+		err = h->ops->tx(h->bus_priv, h->tx_buf, sizeof(*hdr) + skb->len);
+		if (err) {
+			dev_warn_ratelimited(h->dev, "data tx failed (%d), frame %u bytes\n", err,
+					     skb->len);
+			h->ndev->stats.tx_errors++;
+		} else {
+			h->ndev->stats.tx_packets++;
+			h->ndev->stats.tx_bytes += skb->len;
+		}
+		dev_kfree_skb(skb);
+
+		if (netif_queue_stopped(h->ndev) && skb_queue_len(&h->txq) < TXQ_MAX / 2)
+			netif_wake_queue(h->ndev);
+	}
 }
 
 static const struct net_device_ops nrf71h_netdev_ops = {
@@ -486,9 +775,20 @@ struct nrf71h *nrf71h_alloc(struct device *dev, const struct nrf71h_bus_ops *ops
 	init_completion(&h->cmd_done);
 	INIT_LIST_HEAD(&h->evt_list);
 	INIT_WORK(&h->evt_work, nrf71h_evt_work);
+	INIT_DELAYED_WORK(&h->connect_timeout, nrf71h_connect_timeout_work);
+	INIT_DELAYED_WORK(&h->scan_timeout, nrf71h_scan_timeout_work);
+	INIT_WORK(&h->tx_work, nrf71h_tx_work);
+	skb_queue_head_init(&h->txq);
 
+	h->tx_buf = kmalloc(sizeof(struct hosted_hdr) + HOSTED_MAX_DATA_PAYLOAD, GFP_KERNEL);
 	h->wq = alloc_ordered_workqueue("nrf71h", 0);
-	if (!h->wq) {
+	h->tx_wq = alloc_ordered_workqueue("nrf71h_tx", 0);
+	if (!h->tx_buf || !h->wq || !h->tx_wq) {
+		if (h->wq)
+			destroy_workqueue(h->wq);
+		if (h->tx_wq)
+			destroy_workqueue(h->tx_wq);
+		kfree(h->tx_buf);
 		wiphy_free(wiphy);
 		return NULL;
 	}
@@ -510,7 +810,7 @@ int nrf71h_register(struct nrf71h *h)
 	int err;
 
 	err = nrf71h_cmd(h, HOSTED_OP_HELLO, &hello, sizeof(hello), HOSTED_OP_HELLO_RSP,
-			 &rsp, sizeof(rsp), &rlen);
+			 &rsp, sizeof(rsp), &rlen, CMD_TIMEOUT_MS);
 	if (err) {
 		dev_err(h->dev, "HELLO failed (%d)\n", err);
 		return err;
@@ -548,6 +848,7 @@ int nrf71h_register(struct nrf71h *h)
 	h->ndev->ieee80211_ptr = &h->wdev;
 	h->ndev->netdev_ops = &nrf71h_netdev_ops;
 	h->ndev->needs_free_netdev = true;
+	netif_carrier_off(h->ndev);
 	SET_NETDEV_DEV(h->ndev, wiphy_dev(h->wiphy));
 	eth_hw_addr_set(h->ndev, h->mac);
 
@@ -574,9 +875,12 @@ EXPORT_SYMBOL_GPL(nrf71h_register);
 
 void nrf71h_unregister(struct nrf71h *h)
 {
-	struct cfg80211_scan_info info = { .aborted = true };
-	struct cfg80211_scan_request *req;
-	unsigned long flags;
+	WRITE_ONCE(h->connected, false);
+	h->connecting = false;
+	cancel_delayed_work_sync(&h->connect_timeout);
+	cancel_delayed_work_sync(&h->scan_timeout);
+	/* before the netdev goes down: cfg80211 warns about pending scans */
+	nrf71h_finish_scan(h, true);
 
 	if (h->registered) {
 		unregister_netdev(h->ndev);
@@ -585,14 +889,9 @@ void nrf71h_unregister(struct nrf71h *h)
 	}
 
 	cancel_work_sync(&h->evt_work);
+	cancel_work_sync(&h->tx_work);
 	flush_workqueue(h->wq);
-
-	spin_lock_irqsave(&h->scan_lock, flags);
-	req = h->scan_req;
-	h->scan_req = NULL;
-	spin_unlock_irqrestore(&h->scan_lock, flags);
-	if (req)
-		cfg80211_scan_done(req, &info);
+	skb_queue_purge(&h->txq);
 
 	kfree(h->band_2g.channels);
 	kfree(h->band_5g.channels);
@@ -610,6 +909,8 @@ void nrf71h_free(struct nrf71h *h)
 		kfree(e);
 	}
 	destroy_workqueue(h->wq);
+	destroy_workqueue(h->tx_wq);
+	kfree(h->tx_buf);
 	wiphy_free(h->wiphy);
 }
 EXPORT_SYMBOL_GPL(nrf71h_free);
