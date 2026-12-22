@@ -75,7 +75,8 @@ static struct {
 	uint8_t band;
 	uint8_t channel;
 	uint8_t security;
-	uint8_t psk[HOSTED_PSK_LEN];
+	uint8_t key_len;
+	uint8_t key[HOSTED_MAX_KEY_LEN];
 } conn_job;
 
 static const struct hosted_transport *transport;
@@ -262,7 +263,7 @@ static void handle_hello(uint16_t seq)
 	struct hosted_hello_rsp rsp = {
 		.version = sys_cpu_to_le16(HOSTED_PROTO_VERSION),
 		.caps = sys_cpu_to_le16(HOSTED_CAP_SCAN | HOSTED_CAP_CONNECT_OPEN | HOSTED_CAP_DATA |
-				 HOSTED_CAP_CONNECT_WPA2_PSK),
+				 HOSTED_CAP_CONNECT_WPA2_PSK | HOSTED_CAP_CONNECT_WPA3_SAE),
 	};
 
 	if (iface != NULL) {
@@ -367,11 +368,18 @@ static void conn_work_handler(struct k_work *work)
 	if (conn_job.security == HOSTED_SEC_WPA2_PSK) {
 		/* The host derived the PMK, the supplicant runs the 4-way handshake */
 		params.security = WIFI_SECURITY_TYPE_PSK;
-		params.psk = conn_job.psk;
-		params.psk_length = sizeof(conn_job.psk);
+		params.psk = conn_job.key;
+		params.psk_length = conn_job.key_len;
 		params.psk_is_pbkdf2 = true;
+	} else if (conn_job.security == HOSTED_SEC_WPA3_SAE) {
+		/* H2E and hunting-and-pecking are both accepted */
+		params.security = WIFI_SECURITY_TYPE_SAE_AUTO;
+		params.sae_password = conn_job.key;
+		params.sae_password_length = conn_job.key_len;
 	}
-	params.mfp = WIFI_MFP_OPTIONAL;
+	/* WPA3 mandates management frame protection */
+	params.mfp = conn_job.security == HOSTED_SEC_WPA3_SAE ? WIFI_MFP_REQUIRED
+							      : WIFI_MFP_OPTIONAL;
 	params.channel = conn_job.channel ? conn_job.channel : WIFI_CHANNEL_ANY;
 	params.band = conn_job.channel ? (conn_job.band == HOSTED_BAND_5G ? WIFI_FREQ_BAND_5_GHZ
 									  : WIFI_FREQ_BAND_2_4_GHZ)
@@ -392,7 +400,7 @@ static void conn_work_handler(struct k_work *work)
 
 	LOG_INF("connect request returned %d", err);
 	/* The supplicant keeps its own copy of the key */
-	memset(conn_job.psk, 0, sizeof(conn_job.psk));
+	memset(conn_job.key, 0, sizeof(conn_job.key));
 	atomic_set(&conn_busy, 0);
 
 	if (err) {
@@ -412,7 +420,12 @@ static void handle_connect_req(uint16_t seq, const uint8_t *payload, size_t plen
 	}
 
 	if (req->security == HOSTED_SEC_WPA2_PSK) {
-		if (req->psk_len != HOSTED_PSK_LEN) {
+		if (req->key_len != HOSTED_PSK_LEN) {
+			send_status(HOSTED_OP_CONNECT_RSP, seq, HOSTED_STATUS_ERR);
+			return;
+		}
+	} else if (req->security == HOSTED_SEC_WPA3_SAE) {
+		if (req->key_len < HOSTED_SAE_PW_MIN || req->key_len > HOSTED_SAE_PW_MAX) {
 			send_status(HOSTED_OP_CONNECT_RSP, seq, HOSTED_STATUS_ERR);
 			return;
 		}
@@ -432,7 +445,8 @@ static void handle_connect_req(uint16_t seq, const uint8_t *payload, size_t plen
 	conn_job.band = req->band;
 	conn_job.channel = req->channel;
 	conn_job.security = req->security;
-	memcpy(conn_job.psk, req->psk, sizeof(conn_job.psk));
+	conn_job.key_len = req->key_len;
+	memcpy(conn_job.key, req->key, sizeof(conn_job.key));
 
 	/* Accept now, the outcome is reported with HOSTED_OP_EVT_CONNECT_RESULT */
 	k_work_submit_to_queue(&conn_q, &conn_work);

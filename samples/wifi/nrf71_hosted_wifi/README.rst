@@ -12,11 +12,13 @@ the supplicant stay on the device (FullMAC), the host sends commands and
 receives events over a small protocol. The Bluetooth controller is exposed to
 the host at the same time through the native USB Bluetooth class.
 
-Implemented: **Wi-Fi scan**, **connect to open and WPA2-PSK networks** and the data
-path (802.3 frames in both directions). For WPA2-PSK the host derives the PMK
-(passphrase and SSID, done by wpa_supplicant) and sends it with the connect
-request, the supplicant on the device runs the 4-way handshake. Other security
-types are rejected with ``HOSTED_STATUS_NOTSUP``.
+Implemented: **Wi-Fi scan**, **connect to open, WPA2-PSK and WPA3-SAE networks** and
+the data path (802.3 frames in both directions). For WPA2-PSK the host derives
+the PMK (passphrase and SSID, done by wpa_supplicant) and sends it with the
+connect request, the supplicant on the device runs the 4-way handshake. For
+WPA3-SAE the host sends the password (SAE offload) and the supplicant on the
+device runs the SAE exchange, management frame protection is required. Other
+security types are rejected with ``HOSTED_STATUS_NOTSUP``.
 
 Architecture
 ************
@@ -70,10 +72,26 @@ Testing
       wpa_passphrase <ssid> <passphrase> | sed '/#psk/d' > /tmp/nrf71.conf
       sudo wpa_supplicant -Dnl80211 -iwlan0 -c/tmp/nrf71.conf -B
       sudo dhclient -v wlan0
+#. Connect to a **WPA3-SAE** access point. This needs **wpa_supplicant 2.11 or
+   newer**, older versions (2.10 is what Ubuntu 22.04, 24.04 and 25.04 ship) do
+   not support SAE offload and never select the network. Build it from source
+   and run it standalone, the interface must not be managed by NetworkManager::
+
+      nmcli device set wlan0 managed no
+      printf 'network={\n ssid="<ssid>"\n key_mgmt=SAE\n sae_password="<password>"\n ieee80211w=2\n}\n' > sae.conf
+      sudo ./wpa_supplicant -Dnl80211 -iwlan0 -c sae.conf
+      sudo dhclient -v wlan0
 #. Bluetooth: ``btusb`` binds automatically, check with ``hciconfig`` or ``bluetoothctl list``.
 
 Status
 ******
+
+WPA3-SAE was tested with wpa_supplicant 2.11 on the 2.4 GHz band and on the
+5 GHz band (channel 36) of a transition mode access point, the connection
+completes in well under a second. Connection attempts failed or took several
+seconds while the access point used automatic 5 GHz channel selection and while
+another wpa_supplicant or NetworkManager scanned on the same interface. Use a
+fixed channel and run a single wpa_supplicant on the interface.
 
 Scan, Bluetooth, connect to open and WPA2-PSK networks (WPA2/WPA3 transition
 mode access point), DHCP and ping were tested on hardware, with NetworkManager

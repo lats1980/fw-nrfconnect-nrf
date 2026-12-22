@@ -77,12 +77,16 @@ struct hosted_hello_rsp {
 	__u8 rsvd[2];
 } __packed;
 
-#define HOSTED_PSK_LEN		32
+#define HOSTED_PSK_LEN		32	/* PMK of WPA2-PSK */
+#define HOSTED_SAE_PW_MIN	8	/* SAE password length range */
+#define HOSTED_SAE_PW_MAX	128
+#define HOSTED_MAX_KEY_LEN	HOSTED_SAE_PW_MAX
 
 #define HOSTED_CAP_SCAN		(1U << 0)
 #define HOSTED_CAP_CONNECT_OPEN	(1U << 1)	/* connect to open networks */
 #define HOSTED_CAP_DATA		(1U << 2)	/* data channel */
 #define HOSTED_CAP_CONNECT_WPA2_PSK	(1U << 3)	/* WPA2-PSK, 4-way handshake on the device */
+#define HOSTED_CAP_CONNECT_WPA3_SAE	(1U << 4)	/* WPA3-SAE, handshake on the device */
 
 /* status codes returned in HOSTED_OP_*_RSP and HOSTED_OP_EVT_SCAN_DONE */
 #define HOSTED_STATUS_OK	0
@@ -131,10 +135,14 @@ struct hosted_connect_req {
 	__u8 bssid[6];		/* all zero: any BSSID */
 	__u8 band;		/* enum hosted_band, ignored if channel is 0 */
 	__u8 channel;		/* 0: any channel */
-	__u8 security;		/* enum hosted_sec: HOSTED_SEC_OPEN or HOSTED_SEC_WPA2_PSK */
-	__u8 psk_len;		/* 0, or 32 for HOSTED_SEC_WPA2_PSK */
+	__u8 security;		/* HOSTED_SEC_OPEN, _WPA2_PSK or _WPA3_SAE */
+	__u8 key_len;		/* 0 for open, HOSTED_PSK_LEN for WPA2-PSK,
+				 * HOSTED_SAE_PW_MIN..MAX for WPA3-SAE
+				 */
 	__u8 rsvd;
-	__u8 psk[32];		/* pairwise master key, PBKDF2(passphrase, SSID) */
+	__u8 key[HOSTED_MAX_KEY_LEN];	/* WPA2-PSK: PMK = PBKDF2(passphrase, SSID),
+					 * WPA3-SAE: the password
+					 */
 } __packed;
 
 /* HOSTED_OP_EVT_CONNECT_RESULT */
