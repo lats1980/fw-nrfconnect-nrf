@@ -43,11 +43,25 @@ static void rx_thread(void *p1, void *p2, void *p3)
 {
 	static uint8_t frame[HOSTED_MAX_DATA_PAYLOAD];
 
-	while (true) {
-		int len = recv(sock, frame, sizeof(frame), 0);
+	struct zsock_pollfd pfd = { .fd = sock, .events = ZSOCK_POLLIN };
 
-		if (len <= 0) {
+	while (true) {
+		int len;
+
+		/* A blocking recv() holds the lock of the file descriptor while it
+		 * waits, which blocks every sendto() on the same socket until the
+		 * next frame arrives. poll() releases the lock while it waits.
+		 */
+		if (zsock_poll(&pfd, 1, -1) < 0) {
 			k_msleep(10);
+			continue;
+		}
+
+		len = recv(sock, frame, sizeof(frame), ZSOCK_MSG_DONTWAIT);
+		if (len <= 0) {
+			if (len < 0 && errno != EAGAIN) {
+				k_msleep(10);
+			}
 			continue;
 		}
 

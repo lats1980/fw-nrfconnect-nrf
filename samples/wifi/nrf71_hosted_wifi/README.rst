@@ -101,5 +101,3 @@ Known issues:
 
 * The device may stop answering on USB and restart after streaming video for a
   while, the cause has not been found yet.
-* ``sendto()`` of the data path sometimes blocks for one or two seconds and
-  ``data queue full`` is logged under load.
