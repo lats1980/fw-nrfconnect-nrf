@@ -5,8 +5,8 @@ nRF71 hosted Wi-Fi: Linux driver
 
 Linux cfg80211 FullMAC driver for the device firmware in
 ``samples/wifi/nrf71_hosted_wifi``. The device runs the Wi-Fi driver and the
-supplicant, Linux only sends high level commands. Scan, connect to open and
-WPA2-PSK networks and the data path are implemented.
+supplicant, Linux only sends high level commands. Scan, connect to open,
+WPA2-PSK and WPA3-SAE networks and the data path are implemented.
 
 Layout
 ******
@@ -61,13 +61,16 @@ function, so the in-tree ``btusb`` driver binds it without any extra step:
 Limitations
 ***********
 
-* Open and WPA2-PSK (CCMP) only. ``connect`` rejects other security with
-  ``-EOPNOTSUPP``. The driver reports ``NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK``,
-  so wpa_supplicant passes the PMK and the device performs the handshake.
+* Open, WPA2-PSK and WPA3-SAE (CCMP) only. For WPA3-SAE the driver reports
+  ``NL80211_EXT_FEATURE_SAE_OFFLOAD`` and passes the password to the device.
+  wpa_supplicant 2.11 or newer is required for this.
+  For WPA2-PSK it reports ``NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK``, so
+  wpa_supplicant passes the PMK and the device performs the handshake. Other
+  security is rejected with ``-EOPNOTSUPP``.
 * The scan results carry a synthesized RSN element (CCMP and PSK or SAE) built
   from the security type the device reports, not the real one of the access point.
   The device reports WPA3-SAE for WPA2/WPA3 transition mode access points too, so
   SAE implies that PSK is offered as well. A WPA3-only access point therefore
-  fails when connecting with a passphrase instead of being hidden.
+  fails when connecting with PSK instead of being hidden.
 * Frames are sent one bulk transfer at a time from a worker, there is no
   aggregation yet.

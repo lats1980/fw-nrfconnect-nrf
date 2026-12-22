@@ -75,6 +75,9 @@ struct nrf71h {
 	u8 req_sec;		/* enum hosted_sec of the pending connection */
 	u8 req_bssid[ETH_ALEN];
 	struct delayed_work connect_timeout;
+	struct delayed_work authorized_work;	/* cfg80211_port_authorized() */
+	u8 auth_bssid[ETH_ALEN];
+	unsigned int auth_tries;
 
 	/* data path: the bus tx may sleep, so frames are queued to a worker */
 	struct sk_buff_head txq;
@@ -441,6 +444,34 @@ static void nrf71h_connect_timeout_work(struct work_struct *work)
 				WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
 }
 
+#define AUTHORIZED_RETRY_MS	10
+#define AUTHORIZED_MAX_TRIES	100
+
+/* The device only reports a connection once its 4-way handshake or SAE exchange
+ * is complete. Tell wpa_supplicant, which otherwise waits for the first EAPOL
+ * frame and drops the link after 10 seconds. cfg80211 only accepts this once
+ * it has processed the connect event, which is queued, so wait for that.
+ */
+static void nrf71h_authorized_work(struct work_struct *work)
+{
+	struct nrf71h *h = container_of(work, struct nrf71h, authorized_work.work);
+	struct wireless_dev *wdev = h->ndev->ieee80211_ptr;
+
+	if (!READ_ONCE(h->connected))
+		return;
+
+	if (!wdev->connected) {
+		if (++h->auth_tries < AUTHORIZED_MAX_TRIES)
+			queue_delayed_work(h->wq, &h->authorized_work,
+					   msecs_to_jiffies(AUTHORIZED_RETRY_MS));
+		else
+			dev_warn(h->dev, "cfg80211 did not report the connection\n");
+		return;
+	}
+
+	cfg80211_port_authorized(h->ndev, h->auth_bssid, NULL, 0, GFP_KERNEL);
+}
+
 static void nrf71h_evt_connect_result(struct nrf71h *h, const struct hosted_connect_result *r)
 {
 	bool ok = le16_to_cpu(r->status) == HOSTED_STATUS_OK;
@@ -475,6 +506,13 @@ static void nrf71h_evt_connect_result(struct nrf71h *h, const struct hosted_conn
 	netif_carrier_on(h->ndev);
 	cfg80211_connect_result(h->ndev, bssid, NULL, 0, NULL, 0, WLAN_STATUS_SUCCESS, GFP_KERNEL);
 	dev_info(h->dev, "connected to %pM\n", bssid);
+
+	if (h->req_sec != HOSTED_SEC_OPEN) {
+		memcpy(h->auth_bssid, bssid, ETH_ALEN);
+		h->auth_tries = 0;
+		queue_delayed_work(h->wq, &h->authorized_work,
+				   msecs_to_jiffies(AUTHORIZED_RETRY_MS));
+	}
 }
 
 /* Tell cfg80211 that the link is gone without help from the device, for a
@@ -487,6 +525,7 @@ static void nrf71h_drop_link(struct nrf71h *h, u16 reason)
 		return;
 
 	WRITE_ONCE(h->connected, false);
+	cancel_delayed_work(&h->authorized_work);
 	netif_carrier_off(h->ndev);
 	cfg80211_disconnected(h->ndev, reason, NULL, 0, true, GFP_KERNEL);
 }
@@ -509,6 +548,7 @@ static void nrf71h_evt_disconnected(struct nrf71h *h, const struct hosted_discon
 		return;
 
 	WRITE_ONCE(h->connected, false);
+	cancel_delayed_work(&h->authorized_work);
 	netif_carrier_off(h->ndev);
 	cfg80211_disconnected(h->ndev, le16_to_cpu(d->reason), NULL, 0, local, GFP_KERNEL);
 	dev_info(h->dev, "disconnected\n");
@@ -693,8 +733,23 @@ static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 			return -EINVAL;
 		}
 		req.security = HOSTED_SEC_WPA2_PSK;
-		req.psk_len = HOSTED_PSK_LEN;
-		memcpy(req.psk, sme->crypto.psk, HOSTED_PSK_LEN);
+		req.key_len = HOSTED_PSK_LEN;
+		memcpy(req.key, sme->crypto.psk, HOSTED_PSK_LEN);
+	} else if (sme->crypto.wpa_versions &&
+		   !(sme->crypto.wpa_versions &
+		     ~(NL80211_WPA_VERSION_2 | NL80211_WPA_VERSION_3)) &&
+		   sme->crypto.n_akm_suites == 1 &&
+		   sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE &&
+		   (h->caps & HOSTED_CAP_CONNECT_WPA3_SAE)) {
+		/* SAE offload: the password comes with the connect request */
+		if (!sme->crypto.sae_pwd || sme->crypto.sae_pwd_len < HOSTED_SAE_PW_MIN ||
+		    sme->crypto.sae_pwd_len > HOSTED_SAE_PW_MAX) {
+			dev_warn(h->dev, "WPA3-SAE connect without a usable password\n");
+			return -EINVAL;
+		}
+		req.security = HOSTED_SEC_WPA3_SAE;
+		req.key_len = sme->crypto.sae_pwd_len;
+		memcpy(req.key, sme->crypto.sae_pwd, sme->crypto.sae_pwd_len);
 	} else {
 		return -EOPNOTSUPP;
 	}
@@ -723,7 +778,7 @@ static int nrf71h_cfg_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 	err = nrf71h_status_cmd(h, HOSTED_OP_CONNECT_REQ, &req, sizeof(req),
 				HOSTED_OP_CONNECT_RSP, CONNECT_CMD_TIMEOUT_MS);
-	memzero_explicit(req.psk, sizeof(req.psk));
+	memzero_explicit(req.key, sizeof(req.key));
 	if (err) {
 		h->connecting = false;
 		return err;
@@ -870,6 +925,7 @@ struct nrf71h *nrf71h_alloc(struct device *dev, const struct nrf71h_bus_ops *ops
 	INIT_LIST_HEAD(&h->evt_list);
 	INIT_WORK(&h->evt_work, nrf71h_evt_work);
 	INIT_DELAYED_WORK(&h->connect_timeout, nrf71h_connect_timeout_work);
+	INIT_DELAYED_WORK(&h->authorized_work, nrf71h_authorized_work);
 	INIT_DELAYED_WORK(&h->scan_timeout, nrf71h_scan_timeout_work);
 	INIT_WORK(&h->tx_work, nrf71h_tx_work);
 	skb_queue_head_init(&h->txq);
@@ -890,6 +946,11 @@ struct nrf71h *nrf71h_alloc(struct device *dev, const struct nrf71h_bus_ops *ops
 	set_wiphy_dev(wiphy, dev);
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	wiphy->max_scan_ssids = 1;
+	/* Probe request elements from user space are accepted and ignored, the
+	 * device builds its own. Without this cfg80211 rejects every scan that
+	 * carries elements, which wpa_supplicant 2.11 does.
+	 */
+	wiphy->max_scan_ie_len = 512;
 	wiphy->cipher_suites = nrf71h_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(nrf71h_cipher_suites);
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
@@ -925,6 +986,8 @@ int nrf71h_register(struct nrf71h *h)
 	memcpy(h->wiphy->perm_addr, h->mac, ETH_ALEN);
 	if (h->caps & HOSTED_CAP_CONNECT_WPA2_PSK)
 		wiphy_ext_feature_set(h->wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
+	if (h->caps & HOSTED_CAP_CONNECT_WPA3_SAE)
+		wiphy_ext_feature_set(h->wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 
 	err = nrf71h_setup_bands(h);
 	if (err)
@@ -977,6 +1040,7 @@ void nrf71h_unregister(struct nrf71h *h)
 	h->connecting = false;
 	cancel_delayed_work_sync(&h->connect_timeout);
 	cancel_delayed_work_sync(&h->scan_timeout);
+	cancel_delayed_work_sync(&h->authorized_work);
 	/* before the netdev goes down: cfg80211 warns about pending scans */
 	nrf71h_finish_scan(h, true);
 
