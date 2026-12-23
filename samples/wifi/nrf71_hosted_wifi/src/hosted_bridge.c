@@ -44,7 +44,18 @@ struct data_item {
 };
 
 K_MSGQ_DEFINE(hosted_rxq, sizeof(struct rx_item), 12, 4);
-K_MSGQ_DEFINE(hosted_dataq, sizeof(struct data_item), 24, 4);
+K_MSGQ_DEFINE(hosted_dataq, sizeof(struct data_item), CONFIG_HOSTED_DATA_QUEUE_SIZE, 4);
+
+/* Flow control: stop the transport when the queue is nearly full, resume when
+ * it is half empty. The headroom covers the OUT transfers the transport has
+ * already queued.
+ */
+#define DATAQ_HIGH	(CONFIG_HOSTED_DATA_QUEUE_SIZE - 8)
+#define DATAQ_LOW	(CONFIG_HOSTED_DATA_QUEUE_SIZE / 2)
+BUILD_ASSERT(CONFIG_HOSTED_DATA_QUEUE_SIZE >= 16, "data queue too small for flow control");
+
+static atomic_t rx_paused;
+
 K_THREAD_STACK_DEFINE(data_stack, 3072);
 static struct k_thread data_thread_data;
 K_THREAD_STACK_DEFINE(bridge_stack, CONFIG_HOSTED_BRIDGE_STACK_SIZE);
@@ -540,6 +551,18 @@ static void transport_rx(const uint8_t *msg, size_t len)
 		/* Called from the single USB thread: one static item is enough */
 		ditem.len = flen;
 		memcpy(ditem.frame, msg + sizeof(*hdr), flen);
+		if (k_msgq_num_used_get(&hosted_dataq) >= DATAQ_HIGH && transport->rx_pause) {
+			transport->rx_pause(true);
+			atomic_set(&rx_paused, 1);
+			/* The data thread may have emptied the queue before it saw the
+			 * flag, nobody would resume the transport then.
+			 */
+			if (k_msgq_num_used_get(&hosted_dataq) <= DATAQ_LOW &&
+			    atomic_cas(&rx_paused, 1, 0)) {
+				transport->rx_pause(false);
+			}
+		}
+
 		if (k_msgq_put(&hosted_dataq, &ditem, K_NO_WAIT)) {
 			static atomic_t n_drop;
 
@@ -574,6 +597,11 @@ static void data_thread(void *p1, void *p2, void *p3)
 			LOG_INF("rx data from host %u bytes", item.len);
 		}
 		hosted_data_from_host(item.frame, item.len);
+
+		if (atomic_get(&rx_paused) && k_msgq_num_used_get(&hosted_dataq) <= DATAQ_LOW &&
+		    atomic_cas(&rx_paused, 1, 0)) {
+			transport->rx_pause(false);
+		}
 	}
 }
 

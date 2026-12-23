@@ -145,8 +145,12 @@ int hosted_data_start(struct net_if *iface, hosted_data_to_host_t cb)
 		return -errno;
 	}
 
+	/* Same priority as the Wi-Fi driver threads. A lower priority leaves the received
+	 * frames waiting and exhausts the packet pools, a higher one delays the driver
+	 * when it completes transmissions.
+	 */
 	k_thread_create(&hosted_data_rx_thread, hosted_data_rx_stack, K_THREAD_STACK_SIZEOF(hosted_data_rx_stack), rx_thread,
-			NULL, NULL, NULL, K_PRIO_PREEMPT(9), 0, K_NO_WAIT);
+			NULL, NULL, NULL, K_PRIO_COOP(1), 0, K_NO_WAIT);
 	k_thread_name_set(&hosted_data_rx_thread, "hosted_data_rx");
 
 	LOG_INF("data path on interface %d", ifindex);

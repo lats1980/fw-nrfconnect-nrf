@@ -36,6 +36,7 @@ LOG_MODULE_REGISTER(hosted_usb, LOG_LEVEL_INF);
 
 #define HOSTED_MSG_MAX		(sizeof(struct hosted_hdr) + HOSTED_MAX_DATA_PAYLOAD)
 #define HOSTED_STATE_ENABLED	0
+#define HOSTED_STATE_RX_PAUSED	1
 
 UDC_BUF_POOL_DEFINE(hosted_out_pool, CONFIG_HOSTED_USB_OUT_BUF_COUNT,
 		    USBD_MAX_BULK_MPS, sizeof(struct udc_buf_info), NULL);
@@ -100,6 +101,11 @@ static int hosted_out_start(struct usbd_class_data *const c_data)
 
 	if (!atomic_test_bit(&data->state, HOSTED_STATE_ENABLED)) {
 		return -EPERM;
+	}
+
+	/* Without queued OUT buffers the controller answers NAK, the host waits */
+	if (atomic_test_bit(&data->state, HOSTED_STATE_RX_PAUSED)) {
+		return 0;
 	}
 
 	while (true) {
@@ -197,6 +203,7 @@ static void hosted_enable(struct usbd_class_data *const c_data)
 	struct hosted_usb_data *data = usbd_class_get_private(c_data);
 
 	data->rx_have = 0;
+	atomic_clear_bit(&data->state, HOSTED_STATE_RX_PAUSED);
 	atomic_set_bit(&data->state, HOSTED_STATE_ENABLED);
 	LOG_INF("Configuration enabled");
 
@@ -338,8 +345,24 @@ static int hosted_usb_send(const uint8_t *msg, size_t len)
 	return err;
 }
 
+static void hosted_usb_rx_pause(bool pause)
+{
+	struct hosted_usb_data *data = &hosted_data_0;
+
+	if (pause) {
+		atomic_set_bit(&data->state, HOSTED_STATE_RX_PAUSED);
+		return;
+	}
+
+	if (atomic_test_and_clear_bit(&data->state, HOSTED_STATE_RX_PAUSED) &&
+	    hosted_c_data != NULL) {
+		(void)hosted_out_start(hosted_c_data);
+	}
+}
+
 const struct hosted_transport hosted_transport_usb = {
 	.name = "usb",
 	.init = hosted_usb_init,
 	.send = hosted_usb_send,
+	.rx_pause = hosted_usb_rx_pause,
 };

@@ -62,13 +62,21 @@ config HOSTED_WIFI_PS_DISABLE
 
 config HOSTED_DEBUG_STUCK_DUMP
 	bool "Dump thread states when a scan request does not return"
-	default y
 	select THREAD_MONITOR
 	select THREAD_NAME
 	help
 	  Debug aid. If net_mgmt(NET_REQUEST_WIFI_SCAN) has not returned after
 	  three seconds, log every thread with its state and the object it is
 	  waiting on.
+
+config HOSTED_DATA_QUEUE_SIZE
+	int "Frames queued from the host to Wi-Fi"
+	default 32
+	range 16 256
+	help
+	  Frames received from the host wait here for the thread that sends them
+	  on the Wi-Fi interface. When the queue is nearly full, the transport
+	  stops accepting frames from the host until it is half empty.
 
 config HOSTED_BRIDGE_STACK_SIZE
 	int "Bridge thread stack size"

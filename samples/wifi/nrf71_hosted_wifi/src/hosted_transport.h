@@ -14,6 +14,7 @@
 #ifndef HOSTED_TRANSPORT_H_
 #define HOSTED_TRANSPORT_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,6 +28,11 @@ struct hosted_transport {
 	int (*init)(hosted_rx_cb_t rx_cb);
 	/* Send one complete message to the host. May block briefly. */
 	int (*send)(const uint8_t *msg, size_t len);
+	/* Optional flow control. While paused, the transport stops accepting
+	 * messages from the host, so that the host waits instead of the bridge
+	 * dropping frames. Called from any thread, must be idempotent.
+	 */
+	void (*rx_pause)(bool pause);
 };
 
 extern const struct hosted_transport hosted_transport_usb;
