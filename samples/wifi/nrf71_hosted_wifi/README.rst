@@ -97,7 +97,25 @@ Scan, Bluetooth, connect to open and WPA2-PSK networks (WPA2/WPA3 transition
 mode access point), DHCP and ping were tested on hardware, with NetworkManager
 and with a standalone wpa_supplicant.
 
+Throughput measured with iperf3 over the 5 GHz band of a WPA2/WPA3 transition
+mode access point, wpa_supplicant 2.11 running standalone, TCP and UDP with the
+traffic generator on the wired side of the access point:
+
+* TCP download about 50 Mbit/s, TCP upload about 37 Mbit/s.
+* UDP download 64 Mbit/s with 3 to 7% loss, UDP upload 45 Mbit/s with less than
+  1% loss. The loss in the download direction happens on the air, the device
+  forwards every frame it receives.
+
+The shell sample reaches about 50 Mbit/s with the same Wi-Fi driver settings,
+which the ``prj.conf`` of this sample follows. The host sends the frames to the
+device over a USB bulk endpoint, one frame per transfer. When the queue of the
+device is nearly full it stops queueing OUT transfers, the host then waits and
+the traffic is slowed down instead of frames being dropped.
+
 Known issues:
 
 * The device may stop answering on USB and restart after streaming video for a
   while, the cause has not been found yet.
+* A scan request from the host while connected takes the device off the channel
+  for several seconds and the throughput drops during that time. NetworkManager
+  scans in the background, a standalone wpa_supplicant does not.

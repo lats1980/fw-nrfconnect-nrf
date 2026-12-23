@@ -74,3 +74,7 @@ Limitations
   fails when connecting with PSK instead of being hidden.
 * Frames are sent one bulk transfer at a time from a worker, there is no
   aggregation yet.
+* Every scan request is passed on to the device, also while connected. The device
+  leaves the channel for several seconds during a scan and the throughput drops.
+  NetworkManager requests scans in the background, a standalone wpa_supplicant
+  does not. Set the interface to unmanaged for throughput measurements.
